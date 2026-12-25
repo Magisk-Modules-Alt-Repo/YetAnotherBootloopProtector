@@ -184,13 +184,40 @@ zygote_monitor() {
 
 #SystemUI - PID
 
+pid_in_list() {
+	local target="$1"
+	local list="$2"
+	local p
+	for p in $list; do
+		[ "$p" = "$target" ] && return 0
+	done
+	return 1
+}
+
+select_primary_pid() {
+	local list="$1"
+	local p uid first=""
+	for p in $list; do
+		[ -z "$first" ] && first="$p"
+		if [ -r "/proc/$p/status" ]; then
+			uid=$(awk '/^Uid:/{print $2; exit}' "/proc/$p/status" 2>/dev/null)
+			if [ -n "$uid" ] && [ "$uid" -lt 100000 ] 2>/dev/null; then
+				echo "$p"
+				return 0
+			fi
+		fi
+	done
+	echo "$first"
+}
+
 systemui_monitor() {
 	local monitor_dur=30         # Monitor duration
 	local check_int=3            # time between PID checks
 	local max_chg=3              # Max PID changes
 	local pid_chg=0              # Counter for PID changes
-	local last_pid=""            #
-	local curr_pid               #
+	local last_pid=""            # Tracked primary PID
+	local curr_pids              # Space-separated PIDs from pidof
+	local new_pid                # Replacement primary PID
 	local start_time=$(date +%s) # Start time of monitoring
 	local curr_time
 
@@ -203,11 +230,16 @@ systemui_monitor() {
 			break
 		fi
 
-		curr_pid=$(pidof "$PACKAGE")
-		if [ -n "$curr_pid" ] && [ "$curr_pid" != "$last_pid" ]; then
-			pid_chg=$((pid_chg + 1))
-			log_event "SystemUI PID changed: $last_pid -> $curr_pid (Change count: $pid_chg)"
-			last_pid="$curr_pid"
+		curr_pids=$(pidof "$PACKAGE")
+		if [ -n "$curr_pids" ]; then
+			if [ -z "$last_pid" ]; then
+				last_pid=$(select_primary_pid "$curr_pids")
+			elif ! pid_in_list "$last_pid" "$curr_pids"; then
+				new_pid=$(select_primary_pid "$curr_pids")
+				pid_chg=$((pid_chg + 1))
+				log_event "SystemUI PID changed: $last_pid -> $new_pid (Change count: $pid_chg)"
+				last_pid="$new_pid"
+			fi
 		fi
 
 		if [ $pid_chg -ge $max_chg ]; then
@@ -236,15 +268,23 @@ monitor_package() {
 	local MONITOR_TIMEOUT=25 # Total timeout in seconds
 	local CHECK_INTERVAL=5   # Check interval in seconds
 	local FAILURE_TIME=0     # Time elapsed since package stopped running
-	local PREVIOUS_PID=""    # Previous PID of the package
+	local PREVIOUS_PID=""    # Tracked primary PID of the package
+	local CURRENT_PIDS=""
+	local NEW_PID=""
 
 	while true; do
-		CURRENT_PID=$(pidof "$PACKAGE")
+		CURRENT_PIDS=$(pidof "$PACKAGE")
 
-		if [ -n "$CURRENT_PID" ]; then
-			if [ "$CURRENT_PID" != "$PREVIOUS_PID" ]; then
-				log_event "PID of $PACKAGE has changed from $PREVIOUS_PID to $CURRENT_PID."
-				PREVIOUS_PID="$CURRENT_PID"
+		if [ -n "$CURRENT_PIDS" ]; then
+			if [ -z "$PREVIOUS_PID" ]; then
+				PREVIOUS_PID=$(select_primary_pid "$CURRENT_PIDS")
+				if [ ! -f "$lock_file" ]; then
+					systemui_monitor &
+				fi
+			elif ! pid_in_list "$PREVIOUS_PID" "$CURRENT_PIDS"; then
+				NEW_PID=$(select_primary_pid "$CURRENT_PIDS")
+				log_event "PID of $PACKAGE has changed from $PREVIOUS_PID to $NEW_PID."
+				PREVIOUS_PID="$NEW_PID"
 				if [ ! -f "$lock_file" ]; then
 					systemui_monitor &
 				fi
