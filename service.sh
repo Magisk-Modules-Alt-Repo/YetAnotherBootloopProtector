@@ -196,18 +196,20 @@ pid_in_list() {
 
 select_primary_pid() {
 	local list="$1"
-	local p uid first=""
+	local proc_root="${PROC_ROOT:-/proc}"
+	local p uid first="" saw_proc=0
 	for p in $list; do
 		[ -z "$first" ] && first="$p"
-		if [ -r "/proc/$p/status" ]; then
-			uid=$(awk '/^Uid:/{print $2; exit}' "/proc/$p/status" 2>/dev/null)
+		if [ -r "$proc_root/$p/status" ]; then
+			saw_proc=1
+			uid=$(awk '/^Uid:/{print $2; exit}' "$proc_root/$p/status" 2>/dev/null)
 			if [ -n "$uid" ] && [ "$uid" -lt 100000 ] 2>/dev/null; then
 				echo "$p"
 				return 0
 			fi
 		fi
 	done
-	echo "$first"
+	[ "$saw_proc" -eq 0 ] && echo "$first"
 }
 
 systemui_monitor() {
@@ -236,9 +238,11 @@ systemui_monitor() {
 				last_pid=$(select_primary_pid "$curr_pids")
 			elif ! pid_in_list "$last_pid" "$curr_pids"; then
 				new_pid=$(select_primary_pid "$curr_pids")
-				pid_chg=$((pid_chg + 1))
-				log_event "SystemUI PID changed: $last_pid -> $new_pid (Change count: $pid_chg)"
-				last_pid="$new_pid"
+				if [ -n "$new_pid" ]; then
+					pid_chg=$((pid_chg + 1))
+					log_event "SystemUI PID changed: $last_pid -> $new_pid (Change count: $pid_chg)"
+					last_pid="$new_pid"
+				fi
 			fi
 		fi
 
@@ -278,15 +282,17 @@ monitor_package() {
 		if [ -n "$CURRENT_PIDS" ]; then
 			if [ -z "$PREVIOUS_PID" ]; then
 				PREVIOUS_PID=$(select_primary_pid "$CURRENT_PIDS")
-				if [ ! -f "$lock_file" ]; then
+				if [ -n "$PREVIOUS_PID" ] && [ ! -f "$lock_file" ]; then
 					systemui_monitor &
 				fi
 			elif ! pid_in_list "$PREVIOUS_PID" "$CURRENT_PIDS"; then
 				NEW_PID=$(select_primary_pid "$CURRENT_PIDS")
-				log_event "PID of $PACKAGE has changed from $PREVIOUS_PID to $NEW_PID."
-				PREVIOUS_PID="$NEW_PID"
-				if [ ! -f "$lock_file" ]; then
-					systemui_monitor &
+				if [ -n "$NEW_PID" ]; then
+					log_event "PID of $PACKAGE has changed from $PREVIOUS_PID to $NEW_PID."
+					PREVIOUS_PID="$NEW_PID"
+					if [ ! -f "$lock_file" ]; then
+						systemui_monitor &
+					fi
 				fi
 			fi
 			FAILURE_TIME=0
